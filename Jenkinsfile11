@@ -1,41 +1,131 @@
+// Jenkinsfile11 - Docker as a build agent, with
+//   Task 1: Code Checkout stage
+//   Task 2: pipeline-level post handling (+ switch to inject a Docker build error)
+//   Task 3: two containers deployed from the same image
+//   Task 5: Deploy runs only for the develop branch
+//
+// The same text can be pasted into a "Pipeline script" job (Task 4); it does not
+// rely on "Pipeline script from SCM" because Code Checkout does its own git checkout.
+
 pipeline {
   agent any
 
+  options {
+    // The Code Checkout stage is the only place the source is fetched.
+    skipDefaultCheckout(true)
+  }
+
+  parameters {
+    string(name: 'REPO_URL', defaultValue: 'https://github.com/alipkkp75/django-todo-cicd.git',
+           description: 'GitHub repository to build')
+    string(name: 'REPO_BRANCH', defaultValue: 'develop',
+           description: 'Branch to build. Use "feature" to see the Deploy stage get skipped (Task 5)')
+    booleanParam(name: 'INJECT_BUILD_ERROR', defaultValue: false,
+           description: 'Task 2: break the docker build command on purpose to see the failure handling')
+    string(name: 'DEPLOY_WAIT_SECONDS', defaultValue: '30',
+           description: 'How long the containers stay up before they are stopped and removed')
+  }
+
   stages {
-      stage('Build') {
-      agent {
-        docker { image 'django:latest' }
-      }
+
+    // ---------------------------------------------------------------- Task 1
+    stage('Code Checkout') {
       steps {
-            // Run the Django server in the foreground
-            sh 'python3 manage.py' 
-            echo 'Django server started. Proceeding to next stage...'
+        script {
+          def scmVars = git url: params.REPO_URL, branch: params.REPO_BRANCH
+
+          // origin/develop -> develop. BRANCH_NAME is only set by multibranch jobs.
+          env.CURRENT_BRANCH = (env.BRANCH_NAME ?: scmVars.GIT_BRANCH).replaceFirst('^origin/', '')
+
+          echo '===== Repository details ====='
+          sh '''
+            REMOTE_URL=$(git config --get remote.origin.url)
+            echo "Repository name   : $(basename -s .git "$REMOTE_URL")"
+            echo "Remote URL        : $REMOTE_URL"
+            echo "Current commit    : $(git log -1 --oneline)"
+          '''
+          echo "Current Git branch: ${env.CURRENT_BRANCH}"
+        }
+        echo '===== Workspace contents after checkout ====='
+        sh 'pwd && ls -la'
       }
     }
 
-    stage('Deploy') {
+    // ------------------------------------------------- Build (Docker agent)
+    stage('Build') {
+      agent {
+        docker {
+          image 'python:3.9-slim'
+          // The container runs as the Jenkins user, which has no home directory.
+          args '-e HOME=/tmp -e PIP_USER=1 -e PYTHONUSERBASE=/tmp/.local -e PIP_NO_CACHE_DIR=1'
+          // Reuse the workspace that Code Checkout populated.
+          reuseNode true
+        }
+      }
       steps {
-        // Build the image
-        sh 'docker build -t todo .'
-        
-        // Run the container with a specific name (e.g., 'todo_container')
-        sh 'docker run -d -p 8100:8000 --name todo_container todo'
+        sh 'python --version'
+        sh 'pip install django==3.2'
+        sh 'python manage.py check'
+        echo 'Build stage finished inside the Docker build agent.'
+      }
+    }
+
+    // ------------------------------------------------- Task 3 + Task 5
+    stage('Deploy') {
+      when {
+        expression { env.CURRENT_BRANCH == 'develop' }
+      }
+      steps {
+        script {
+          // Task 2: a deliberately invalid sub-command ("buildd") makes this step fail.
+          def buildCmd = params.INJECT_BUILD_ERROR ? 'docker buildd -t todo .' : 'docker build -t todo .'
+
+          // Remove leftovers of an earlier aborted run so the names are free.
+          sh 'docker rm -f todo_container1 todo_container2 || true'
+
+          sh buildCmd
+
+          // Two containers from the same image: host 8000 and 8001 -> container 8000.
+          sh 'docker run -d -p 8000:8000 --name todo_container1 todo'
+          sh 'docker run -d -p 8001:8000 --name todo_container2 todo'
+
+          // Verify both containers are running.
+          sh 'docker ps --filter "name=todo_container" --format "table {{.Names}}\\t{{.Image}}\\t{{.Ports}}\\t{{.Status}}"'
+          sh '''
+            for c in todo_container1 todo_container2; do
+              if [ "$(docker inspect -f '{{.State.Running}}' "$c")" = "true" ]; then
+                echo "$c is running"
+              else
+                echo "$c is NOT running"; exit 1
+              fi
+            done
+          '''
+        }
       }
       post {
         always {
-          echo 'Waiting for 2 minutes before stopping and deleting containers...'
-          // Sleep for 2 minutes before stopping and deleting containers
-          sleep 120
+          echo "Keeping the containers up for ${params.DEPLOY_WAIT_SECONDS} seconds..."
+          sleep time: params.DEPLOY_WAIT_SECONDS.toInteger(), unit: 'SECONDS'
 
-          // Stop the container using its name
-          echo 'Stopping container...'
-          sh 'docker stop todo_container'
-
-          // Remove the container
-          echo 'Removing container...'
-          sh 'docker rm todo_container'
+          echo 'Stopping containers...'
+          sh 'docker stop todo_container1 todo_container2 || true'
+          echo 'Removing containers...'
+          sh 'docker rm todo_container1 todo_container2 || true'
         }
       }
+    }
+  }
+
+  // ---------------------------------------------------------------- Task 2
+  post {
+    success {
+      echo 'Pipeline executed successfully'
+    }
+    failure {
+      echo 'Pipeline execution failed'
+    }
+    always {
+      echo 'Pipeline execution completed'
     }
   }
 }
